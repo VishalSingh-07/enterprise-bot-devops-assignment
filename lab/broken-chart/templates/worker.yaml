@@ -16,10 +16,16 @@ spec:
         app: worker
         {{- include "lab.labels" . | nindent 8 }}
     spec:
+      volumes:
+        - name: worker-cache
+          emptyDir: {}
       containers:
         - name: worker
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          volumeMounts:
+            - name: worker-cache
+              mountPath: /var/cache/app
           ports:
             - name: http
               containerPort: {{ .Values.common.port }}
