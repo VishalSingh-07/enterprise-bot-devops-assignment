@@ -1,137 +1,244 @@
 # Findings — Part 4 debug lab
 
-The terminal investigation is recorded in `part4-session.log`. The chart changes below retain all workloads and the supplied image `docker.io/ebinterview/eb-debug-app:1.0.1`. I observed seven distinct chart problems while working through the lab; several symptoms were masked until earlier problems were fixed.
+## Defect 1
 
-## 1. Migration Job rejected by the API
+**Symptom**
 
-**Symptom** — `./scenario.sh up` printed:
+`./scenario.sh up` failed before the chart finished installing:
 
 ```text
 Job.batch "migrate" is invalid: spec.template.spec.restartPolicy: Required value: valid values: "OnFailure", "Never"
 ```
 
-**Cause** — A Job cannot use `restartPolicy: Always`.
+**Cause**
 
-**Fix** — Set `restartPolicy: OnFailure` in `templates/migrate-job.yaml`.
+The migration Job had `restartPolicy: Always`. That value is not valid for a Job.
 
-**How I found it** — Helm's first installation error named the invalid field. After correcting it, the Job completed.
+**Fix**
 
-## 2. Named image user rejected by `runAsNonRoot`
+I changed the Job to use `restartPolicy: OnFailure`.
 
-**Symptom** — `kubectl describe pod -n debug-lab ...` showed:
+**How I found it**
+
+This was the first Helm error. I fixed it and ran `./scenario.sh up` again so I could see what the pods were doing.
+
+---
+
+## Defect 2
+
+**Symptom**
+
+A pod would not start. In `kubectl describe pod`, I found:
 
 ```text
 Error: container has runAsNonRoot and image has non-numeric user (nonroot), cannot verify user is non-root
 ```
 
-**Cause** — The image specifies the user by name; kubelet cannot verify its numeric UID for `runAsNonRoot: true`.
+**Cause**
 
-**Fix** — Removed `runAsNonRoot: true` from the affected chart template. The image's own non-root user remains in effect.
+The image declares its user as `nonroot` rather than a numeric UID. Kubelet could not check that user against `runAsNonRoot: true`.
 
-**How I found it** — Checked pod Events after the chart installed but the container would not start.
+**Fix**
 
-## 3. Application port differed from probes and Services
+I removed `runAsNonRoot: true` from the affected template. The container still uses the `nonroot` user set by the image.
 
-**Symptom** — `kubectl logs -n debug-lab <backend-pod>` showed:
+**How I found it**
+
+I looked at the pod Events because there were no useful application logs—the container had not started yet.
+
+---
+
+## Defect 3
+
+**Symptom**
+
+The logs showed the application listening on 8081:
 
 ```text
 listening on :8081 (image default is 8081; set PORT to override)
 ```
 
-The chart's probes and Service targeted 8080.
+The chart's Service and probes were using 8080.
 
-**Cause** — A Kubernetes `containerPort` declaration does not change the port on which the process listens.
+**Cause**
 
-**Fix** — Set `PORT: "8080"` in each HTTP workload's environment values. Backend, gateway, worker, reporter, and metrics now use the same application and probe port.
+Setting `containerPort` in a Deployment does not tell the application which port to listen on. Without a `PORT` variable, this image uses 8081.
 
-**How I found it** — Compared the startup log with the rendered probe and Service ports.
+**Fix**
 
-## 4. Gateway called the wrong namespace
+I set `PORT: "8080"` in the environment values for the HTTP workloads.
 
-**Symptom** — `kubectl -n debug-lab logs gateway-cd875d664-g9ndh` showed:
+**How I found it**
+
+I checked the startup log against the Deployment and Service ports, then reapplied the chart and checked readiness again.
+
+---
+
+## Environment issue — ARM64 host and supplied image
+
+**Symptom**
+
+On my first machine, `uname -a` showed `aarch64`. The image failed with:
+
+```text
+exec /eb-debug-app: exec format error
+```
+
+I tried AMD64 emulation, but then saw:
+
+```text
+SIGSEGV: segmentation violation
+```
+
+**Cause**
+
+The supplied image is built for AMD64 and did not run reliably on the ARM64 kind node.
+
+**Action**
+
+I moved to an x86_64 machine. I kept the earlier work in `part4-session.log` and did not change the image name or tag.
+
+**How I found it**
+
+I compared `uname -a` with `kubectl get nodes -o wide`, then checked the container logs.
+
+---
+
+## Defect 4
+
+**Symptom**
+
+The gateway was running but not Ready. Its log said:
 
 ```text
 readiness failed: backend not reachable: GET http://backend.default.svc:8080/healthz: Get "http://backend.default.svc:8080/healthz": dial tcp: lookup backend.default.svc on 10.96.0.10:53: no such host
 ```
 
-**Cause** — `BACKEND_URL` used `default`, while the backend Service lives in `debug-lab`.
+**Cause**
 
-**Fix** — Set `BACKEND_URL: "http://backend.debug-lab.svc:8080"` in `values.yaml`.
+The gateway looked for `backend` in the `default` namespace. The Service is in `debug-lab`.
 
-**How I found it** — The gateway log identified the failing DNS name. The verifier later reported `gateway /status reports backend=ok`.
+**Fix**
 
-## 5. Reporter RoleBinding targeted the wrong ServiceAccount
+I changed `BACKEND_URL` to `http://backend.debug-lab.svc:8080`.
 
-**Symptom** — Reporter logs showed:
+**How I found it**
+
+The wrong namespace was visible in the gateway log. After the change, `./scenario.sh verify` reported `gateway /status reports backend=ok`.
+
+---
+
+## Defect 5
+
+**Symptom**
+
+The reporter logged a 403 when it tried to list pods:
 
 ```text
 pods is forbidden: User "system:serviceaccount:debug-lab:reporter" cannot list resource "pods" in API group "" in the namespace "debug-lab"
 ```
 
-**Cause** — The reporter Deployment uses the `reporter` ServiceAccount, but the RoleBinding subject was `default`.
+**Cause**
 
-**Fix** — Changed the RoleBinding subject to `reporter` in `templates/rbac.yaml`.
+The reporter pod uses the `reporter` ServiceAccount, but the RoleBinding was giving the permission to `default`.
 
-**How I found it** — Compared `serviceAccountName` in the reporter Deployment with the RoleBinding subject and checked `kubectl auth can-i list pods -n debug-lab --as=system:serviceaccount:debug-lab:reporter`; the verifier now passes that permission check.
+**Fix**
 
-## 6. Worker cache path was read-only
+I changed the RoleBinding subject to `reporter`.
 
-**Symptom** — `kubectl -n debug-lab logs worker-5bdfb5c9f8-xvqbf` showed:
+**How I found it**
+
+The 403 included the ServiceAccount name. I compared it with the reporter Deployment and the RoleBinding. After the change, `kubectl auth can-i list pods -n debug-lab --as=system:serviceaccount:debug-lab:reporter` returned `yes`.
+
+---
+
+## Defect 6
+
+**Symptom**
+
+The worker kept restarting. Its log showed:
 
 ```text
 FATAL: worker could not initialise its cache: mkdir /var/cache/app: read-only file system — the process needs a writable directory at /var/cache/app (mount a volume there, or set CACHE_DIR)
 ```
 
-**Cause** — The container has `readOnlyRootFilesystem: true`, but the worker writes a cache at `/var/cache/app`.
+**Cause**
 
-**Fix** — Mounted an `emptyDir` volume at `/var/cache/app` in `templates/worker.yaml` while retaining the read-only root filesystem.
+The root filesystem was read-only, but the worker needed to write its cache under `/var/cache/app`.
 
-**How I found it** — Read the previous container log after `CrashLoopBackOff`; the verifier now reports `worker: 1/1 ready` and no crash-looping pods.
+**Fix**
 
-## 7. Metrics CPU request could not be scheduled
+I mounted an `emptyDir` at `/var/cache/app` and kept the read-only root filesystem setting.
 
-**Symptom** — `kubectl -n debug-lab describe pod metrics-7687898774-h95ws` showed:
+**How I found it**
+
+I read the worker's previous logs after seeing `CrashLoopBackOff`, then checked the pod's mounts. The next verifier run showed the worker at `1/1 ready`.
+
+---
+
+## Defect 7
+
+**Symptom**
+
+The metrics pod stayed Pending. Its Events showed:
 
 ```text
 Warning  FailedScheduling  0/1 nodes are available: 1 Insufficient cpu.
 ```
 
-The pod requested 2 CPUs and limited itself to 4 CPUs. The environment LimitRange caps a container at 1 CPU.
+The chart asked for 2 CPUs and set a 4 CPU limit.
 
-**Cause** — The metrics request exceeded available node CPU, so the pod stayed Pending.
+**Cause**
 
-**Fix** — Set the metrics CPU request to `50m` and limit to `200m` in `values.yaml`.
+The request was too high for the kind node, so the scheduler could not place the pod.
 
-**How I found it** — Inspected the Pending pod's Events and compared its resources with the immutable `cluster-state/limits.yaml`. The verifier now reports `metrics: 1/1 ready`.
+**Fix**
 
-## Remaining reporter failure in the supplied image
+I changed the metrics request to `50m` and its limit to `200m`.
 
-After the RBAC fix, the reporter reaches the API but still fails readiness:
+**How I found it**
+
+I used `kubectl describe pod` on the Pending pod and checked its resource values. Metrics became `1/1 ready` after I reapplied the chart.
+
+---
+
+## Reporter still failing
+
+**Symptom**
+
+Fixing the RoleBinding removed the 403, but the reporter still returned 503:
 
 ```text
 pod list failed: parse pod list: unexpected end of JSON input
 GET /healthz -> 503
 ```
 
-`kubectl --as=system:serviceaccount:debug-lab:reporter -n debug-lab get pods -o json | python3 -m json.tool` parsed successfully. An in-cluster probe using that ServiceAccount received HTTP 200 and a 129,955-byte pod-list response. I also tested the unchanged image against a temporary HTTPS API serving valid PodList JSON: a small response returned `/healthz` 200, while a larger response returned `/healthz` 503 with the same parse error. This points to response truncation or incomplete reading inside the supplied image; its source is unavailable, so I cannot identify the exact code path. I did not change the image or remove workloads to hide the error.
+**Cause**
 
-The verifier's temporary `eb-verify-probe` pod also remained Completed after one run. While that pod name was occupied, the script suppressed its error and reported backend and gateway probe failures even though both Deployments were Ready. Removing only that completed temporary probe and rerunning the unmodified verifier yielded:
+The permission error was fixed, but the reporter still failed while parsing the pod list. I checked the response with `kubectl get pods -o json` and it was valid JSON. I could not see why the application treats it as incomplete because the image source was not provided.
+
+**Fix**
+
+I did not find a safe chart change for this. I left the supplied image and all workloads in place.
+
+**How I found it**
+
+I checked the reporter logs, confirmed the ServiceAccount could list pods, and validated the JSON returned by the API. The last `./scenario.sh verify` passed 9 checks and failed the 2 reporter checks.
 
 ```text
-PASS  migrate Job completed
-PASS  deployment backend: 1/1 ready
-PASS  deployment gateway: 1/1 ready
-PASS  deployment worker: 1/1 ready
-FAIL  deployment reporter: 0/1 ready
-PASS  deployment metrics: 1/1 ready
-PASS  no pods in CrashLoopBackOff
-PASS  ServiceAccount debug-lab/reporter can list pods
-PASS  backend answers on http://backend:8080/healthz
-PASS  gateway /status reports backend=ok
-FAIL  reporter /report does not return a pod count
-2 check(s) failing, 9 passing.
+ ./scenario.sh verify
+==> verifying goal state in namespace debug-lab
+  PASS  migrate Job completed
+  PASS  deployment backend: 1/1 ready
+  PASS  deployment gateway: 1/1 ready
+  PASS  deployment worker: 1/1 ready
+  FAIL  deployment reporter: 0/1 ready
+  PASS  deployment metrics: 1/1 ready
+  PASS  no pods in CrashLoopBackOff
+  PASS  ServiceAccount debug-lab/reporter can list pods
+  PASS  backend answers on http://backend:8080/healthz
+  PASS  gateway /status reports backend=ok
+  FAIL  reporter /report does not return a pod count
+
+2 check(s) failing, 9 passing. Keep digging — every failure is a symptom.
 ```
-
-## Environment note — ARM64 host
-
-The initial investigation ran on ARM64; `uname -a` reported `aarch64`. The AMD64-only prebuilt lab image first failed with `exec /eb-debug-app: exec format error`; emulation later produced a segmentation fault. I moved to an x86_64 host and retained that initial investigation in the session recording. The image repository and tag were unchanged.
